@@ -71,8 +71,24 @@ class Command(BaseCommand):
 
         # Resolve target SchoolClass objects up front so a missing/typo'd
         # class name is caught before touching any student, not mid-loop.
-        class_by_name = {c.name: c for c in SchoolClass.objects.all()}
-        target_class_cache = {}
+        all_classes = list(SchoolClass.objects.all())
+        class_by_name = {}
+        for c in all_classes:
+            class_by_name.setdefault(c.name, []).append(c)
+
+        def pick_target(old_cls, new_name):
+            """
+            Same-section target when classes have sections (Basic 3 A -> Basic 4 A),
+            otherwise the only class with that name. Returns None if ambiguous.
+            """
+            candidates = class_by_name.get(new_name, [])
+            if len(candidates) == 1:
+                return candidates[0]
+            same = [c for c in candidates if (c.section or "") == (old_cls.section or "")]
+            return same[0] if len(same) == 1 else None
+
+        # Validate up front so a missing/typo'd class name is caught before
+        # touching any student, not mid-loop.
         for old_name, new_name in CLASS_PROMOTION_MAP.items():
             if old_name not in class_by_name:
                 self.stdout.write(self.style.WARNING(
@@ -81,7 +97,11 @@ class Command(BaseCommand):
                 continue
             if new_name not in class_by_name:
                 raise CommandError(f"Target class {new_name!r} does not exist. Aborting.")
-            target_class_cache[old_name] = class_by_name[new_name]
+            for old_cls in class_by_name[old_name]:
+                if pick_target(old_cls, new_name) is None:
+                    raise CommandError(
+                        f"Cannot tell which {new_name!r} section {old_cls} should move to. Aborting."
+                    )
 
         students = (
             Student.objects
@@ -94,7 +114,8 @@ class Command(BaseCommand):
 
         for student in students:
             old_class = student.school_class
-            new_class = target_class_cache.get(old_class.name)
+            new_name = CLASS_PROMOTION_MAP.get(old_class.name)
+            new_class = pick_target(old_class, new_name) if new_name else None
 
             if new_class is None:
                 left_in_place.append(student)

@@ -81,7 +81,15 @@ class DuplicateSubjectTests(TestCase):
         call_command("audit_stray_result_classes", "--term", TERM, "--year", YEAR, stdout=out)
         self.assertIn("DUPLICATE", out.getvalue())
         self.assertEqual(Result.objects.filter(student=self.student).count(), 3)   # dry run wrote nothing
-        call_command("audit_stray_result_classes", "--term", TERM, "--year", YEAR, "--apply", stdout=StringIO())
+        from django.core.management.base import CommandError
+        with self.assertRaises(CommandError):   # --apply without --backup is refused
+            call_command("audit_stray_result_classes", "--term", TERM, "--year", YEAR, "--apply", stdout=StringIO())
+        import tempfile, os, csv
+        bk = os.path.join(tempfile.mkdtemp(), "bk.csv")
+        call_command("audit_stray_result_classes", "--term", TERM, "--year", YEAR, "--apply", "--backup", bk, stdout=StringIO())
+        with open(bk) as fh:
+            saved = list(csv.DictReader(fh))
+        self.assertIn(str(self.stale.pk), [r["id"] for r in saved if r["action"] == "deleted-duplicate"])
         self.assertEqual(Result.objects.filter(student=self.student).count(), 2)
         self.assertFalse(Result.objects.filter(pk=self.stale.pk).exists())
         self.assertTrue(Result.objects.filter(pk=self.fresh.pk).exists())
@@ -91,7 +99,9 @@ class DuplicateSubjectTests(TestCase):
         self.fresh.delete()
         old = Result.objects.create(student=self.student, subject=self.m3, school_class=self.b4,
                                     term=TERM, year=YEAR, reopen=10, ca=20, exams=20)
-        call_command("audit_stray_result_classes", "--term", TERM, "--year", YEAR, "--apply", stdout=StringIO())
+        import tempfile, os
+        bk = os.path.join(tempfile.mkdtemp(), "bk.csv")
+        call_command("audit_stray_result_classes", "--term", TERM, "--year", YEAR, "--apply", "--backup", bk, stdout=StringIO())
         old.refresh_from_db()
         self.assertEqual(old.subject_id, self.m4.id)
 
