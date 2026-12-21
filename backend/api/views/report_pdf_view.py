@@ -384,7 +384,7 @@ def generate_student_report_pdf(student_id, term, year):
                     term=term,
                     year=year,
                 )
-                .select_related("subject")
+                .select_related("subject", "student")
             )
 
         if raw_class_results:

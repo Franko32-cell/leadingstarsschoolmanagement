@@ -334,7 +334,7 @@ class StudentReportView(APIView):
                         term=term,
                         year=year,
                     )
-                    .select_related("subject")
+                    .select_related("subject", "student")
                 )
 
             if raw_class_results:
