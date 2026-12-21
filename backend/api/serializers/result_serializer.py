@@ -57,6 +57,28 @@ class ResultSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(f"'{k}' must be an object or null.")
         return value
 
+    def validate(self, attrs):
+        """
+        A result's subject must belong to the student's CURRENT class.
+        Subjects are per-class rows; saving a subject from another class
+        creates a second, same-named row on the student's report.
+        """
+        student = attrs.get("student") or getattr(self.instance, "student", None)
+        subject = attrs.get("subject") or getattr(self.instance, "subject", None)
+        if (
+            student is not None and subject is not None
+            and student.school_class_id
+            and subject.school_class_id != student.school_class_id
+        ):
+            raise serializers.ValidationError({
+                "subject": (
+                    f"'{subject.name}' belongs to {subject.school_class}, but "
+                    f"{student.full_name} is in {student.school_class}. "
+                    "Pick the subject from the student's own class."
+                )
+            })
+        return attrs
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------

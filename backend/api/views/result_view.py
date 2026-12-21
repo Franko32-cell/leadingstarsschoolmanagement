@@ -11,8 +11,13 @@ from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 
 from apps.results.models import Result
+from apps.students.models import Student
+from apps.subjects.models import Subject
 from api.serializers.result_serializer import ResultSerializer
-from .grades import get_grade_and_remark, get_thresholds, get_overall_grade
+from .grades import (
+    get_grade_and_remark, get_thresholds, get_overall_grade,
+    dedupe_results_by_subject, round_half_up,
+)
 
 # ── Audit logging ────────────────────────────────────────────────────────
 from apps.audit.models import AuditLog
@@ -375,6 +380,21 @@ class ResultViewSet(ModelViewSet):
                 continue
 
             try:
+                # Reject a subject from another class: subjects are per-class
+                # rows, so saving one creates a duplicate same-named subject
+                # on the student's report.
+                chk = Subject.objects.filter(pk=record["subject"]).first()
+                stu = Student.objects.filter(pk=record["student"]).first()
+                if chk is None or stu is None:
+                    errors.append({"record": record, "error": "Unknown student or subject."})
+                    continue
+                if stu.school_class_id and chk.school_class_id != stu.school_class_id:
+                    errors.append({"record": record, "error": (
+                        f"Subject '{chk.name}' belongs to {chk.school_class}, but "
+                        f"{stu.full_name} is in {stu.school_class}."
+                    )})
+                    continue
+
                 existing = Result.objects.filter(
                     student_id=record["student"],
                     subject_id=record["subject"],
@@ -515,6 +535,14 @@ class ResultViewSet(ModelViewSet):
             qs = qs.filter(year=year)
 
         results = list(qs)
+        # One row per subject name per student (see dedupe_results_by_subject).
+        by_student: dict = {}
+        for r in results:
+            by_student.setdefault(r.student_id, []).append(r)
+        results = [
+            r for rows in by_student.values()
+            for r in dedupe_results_by_subject(rows, rows[0].student.school_class_id)
+        ]
         assign_subject_positions(results)
 
         student_map: dict = {}

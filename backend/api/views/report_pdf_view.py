@@ -84,6 +84,7 @@ from .grades import (
     fmt_date,
 )
 from .result_view import assign_subject_positions
+from .grades import dedupe_results_by_subject, round_half_up
 from apps.results.views import format_position
 
 # ---------------------------------------------------------------------------
@@ -338,7 +339,9 @@ def generate_student_report_pdf(student_id, term, year):
     # like the student had been "promoted into the same class").
     # Falls back to the current class only when there are no results
     # at all for this term/year (nothing else to go on).
-    results_list = list(results)
+    results_list = dedupe_results_by_subject(
+        list(results.order_by("id")), student.school_class_id,
+    )
     own_class_counts = Counter(
         r.school_class_id for r in results_list if r.school_class_id is not None
     )
@@ -350,8 +353,8 @@ def generate_student_report_pdf(student_id, term, year):
             None,
         )
     class_name = (
-        term_school_class.name if term_school_class
-        else (student.school_class.name if student.school_class else "-")
+        str(term_school_class) if term_school_class
+        else (str(student.school_class) if student.school_class else "-")
     )
 
     # ── Subjects ─────────────────────────────────────────────────
@@ -423,6 +426,20 @@ def generate_student_report_pdf(student_id, term, year):
             # Only keep this class's rows for students whose OVERALL
             # majority class really is this one.
             class_results = [r for r in raw_class_results if r.student_id in valid_student_ids]
+            # One row per subject name per student (own student keeps exactly
+            # the rows shown on the report so positions line up).
+            _per_student: dict = {}
+            for r in class_results:
+                _per_student.setdefault(r.student_id, []).append(r)
+            _own_ids = {r.id for r in results_list}
+            class_results = [
+                r
+                for sid, rows in _per_student.items()
+                for r in (
+                    [x for x in rows if x.id in _own_ids] if sid == student.id
+                    else dedupe_results_by_subject(rows, target_class_id)
+                )
+            ]
 
         if class_results:
             assign_subject_positions(class_results)
@@ -434,7 +451,7 @@ def generate_student_report_pdf(student_id, term, year):
         # FIX: recompute from components instead of trusting r.score,
         # which has been found to be stale/out-of-sync for some rows.
         # See _computed_score() docstring for why.
-        score = int(round(_computed_score(r)))
+        score = round_half_up(_computed_score(r))
         grade, remark = get_grade_and_remark(score, thresholds)
         subjects.append({
             "name": r.subject.name,
@@ -449,7 +466,7 @@ def generate_student_report_pdf(student_id, term, year):
         total_score += score
 
     subject_count = len(subjects)
-    average = round(total_score / subject_count) if subject_count else 0
+    average = round_half_up(total_score / subject_count) if subject_count else 0
     overall_grade = get_overall_grade(average, thresholds)
 
     # ── Class roll count + overall position ─────────────────────────
@@ -482,10 +499,10 @@ def generate_student_report_pdf(student_id, term, year):
         if class_results:
             totals: dict[int, list[int]] = {}
             for r in class_results:
-                totals.setdefault(r.student_id, []).append(int(round(_computed_score(r))))
+                totals.setdefault(r.student_id, []).append(round_half_up(_computed_score(r)))
 
             averages = [
-                (sid, round(sum(scores) / len(scores)))
+                (sid, round_half_up(sum(scores) / len(scores)))
                 for sid, scores in totals.items() if scores
             ]
             averages.sort(key=lambda pair: (-pair[1], pair[0]))

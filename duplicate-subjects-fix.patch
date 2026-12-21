@@ -1,0 +1,849 @@
+--- a/backend/api/serializers/result_serializer.py
++++ b/backend/api/serializers/result_serializer.py
+@@ -57,6 +57,28 @@
+                 raise serializers.ValidationError(f"'{k}' must be an object or null.")
+         return value
+ 
++    def validate(self, attrs):
++        """
++        A result's subject must belong to the student's CURRENT class.
++        Subjects are per-class rows; saving a subject from another class
++        creates a second, same-named row on the student's report.
++        """
++        student = attrs.get("student") or getattr(self.instance, "student", None)
++        subject = attrs.get("subject") or getattr(self.instance, "subject", None)
++        if (
++            student is not None and subject is not None
++            and student.school_class_id
++            and subject.school_class_id != student.school_class_id
++        ):
++            raise serializers.ValidationError({
++                "subject": (
++                    f"'{subject.name}' belongs to {subject.school_class}, but "
++                    f"{student.full_name} is in {student.school_class}. "
++                    "Pick the subject from the student's own class."
++                )
++            })
++        return attrs
++
+     # ------------------------------------------------------------------
+     # Helpers
+     # ------------------------------------------------------------------
+--- a/backend/api/views/grades.py
++++ b/backend/api/views/grades.py
+@@ -30,6 +30,7 @@
+     (80, "B",  "VERY GOOD"),
+     (60, "C",  "GOOD"),
+     (55, "D",  "HIGH AVERAGE"),
++    (50, "E",  "AVERAGE"),
+     (45, "E2", "BELOW AVERAGE"),
+     (40, "E3", "LOW"),
+     (35, "E4", "LOWER"),
+@@ -229,6 +230,51 @@
+ # ---------------------------------------------------------------------------
+ 
+ 
++def round_half_up(value) -> int:
++    """
++    Round to the nearest whole number, with .5 always rounding UP (72.5 -> 73).
++    Python's built-in round() rounds half to even (72.5 -> 72) while the
++    frontend's Math.round rounds half up, so the report and screen disagreed.
++    """
++    from decimal import Decimal, ROUND_HALF_UP
++    return int(Decimal(str(value or 0)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
++
++
++def normalize_subject_name(name) -> str:
++    """Key used to decide two Subject rows are 'the same subject'."""
++    return " ".join(str(name or "").split()).casefold()
++
++
++def dedupe_results_by_subject(results, current_class_id=None):
++    """
++    Collapse Result rows for ONE student so each subject name appears once.
++
++    Subjects are per-class rows, so a student can legitimately end up with two
++    Result rows whose subjects have the same name (e.g. a carried-forward row
++    still pointing at last year's class subject plus a freshly entered row
++    for the current class). Preference order for the row kept:
++      1. subject belongs to the student's current class
++      2. row whose own school_class matches the current class
++      3. most recently created / highest id
++    Original ordering of first appearance is preserved.
++    """
++    best = {}
++    order = []
++    for r in results:
++        key = normalize_subject_name(r.subject.name)
++        rank = (
++            1 if current_class_id and r.subject.school_class_id == current_class_id else 0,
++            1 if current_class_id and r.school_class_id == current_class_id else 0,
++            r.id or 0,
++        )
++        if key not in best:
++            order.append(key)
++            best[key] = (rank, r)
++        elif rank > best[key][0]:
++            best[key] = (rank, r)
++    return [best[k][1] for k in order]
++
++
+ def get_thresholds(level: str) -> list:
+     if level in ("basic_1_6", "nursery_kg"):
+         return GRADE_THRESHOLDS_B16
+--- a/backend/api/views/report_pdf_view.py
++++ b/backend/api/views/report_pdf_view.py
+@@ -84,6 +84,7 @@
+     fmt_date,
+ )
+ from .result_view import assign_subject_positions
++from .grades import dedupe_results_by_subject, round_half_up
+ from apps.results.views import format_position
+ 
+ # ---------------------------------------------------------------------------
+@@ -338,7 +339,9 @@
+     # like the student had been "promoted into the same class").
+     # Falls back to the current class only when there are no results
+     # at all for this term/year (nothing else to go on).
+-    results_list = list(results)
++    results_list = dedupe_results_by_subject(
++        list(results.order_by("id")), student.school_class_id,
++    )
+     own_class_counts = Counter(
+         r.school_class_id for r in results_list if r.school_class_id is not None
+     )
+@@ -350,8 +353,8 @@
+             None,
+         )
+     class_name = (
+-        term_school_class.name if term_school_class
+-        else (student.school_class.name if student.school_class else "-")
++        str(term_school_class) if term_school_class
++        else (str(student.school_class) if student.school_class else "-")
+     )
+ 
+     # ── Subjects ─────────────────────────────────────────────────
+@@ -423,6 +426,20 @@
+             # Only keep this class's rows for students whose OVERALL
+             # majority class really is this one.
+             class_results = [r for r in raw_class_results if r.student_id in valid_student_ids]
++            # One row per subject name per student (own student keeps exactly
++            # the rows shown on the report so positions line up).
++            _per_student: dict = {}
++            for r in class_results:
++                _per_student.setdefault(r.student_id, []).append(r)
++            _own_ids = {r.id for r in results_list}
++            class_results = [
++                r
++                for sid, rows in _per_student.items()
++                for r in (
++                    [x for x in rows if x.id in _own_ids] if sid == student.id
++                    else dedupe_results_by_subject(rows, target_class_id)
++                )
++            ]
+ 
+         if class_results:
+             assign_subject_positions(class_results)
+@@ -434,7 +451,7 @@
+         # FIX: recompute from components instead of trusting r.score,
+         # which has been found to be stale/out-of-sync for some rows.
+         # See _computed_score() docstring for why.
+-        score = int(round(_computed_score(r)))
++        score = round_half_up(_computed_score(r))
+         grade, remark = get_grade_and_remark(score, thresholds)
+         subjects.append({
+             "name": r.subject.name,
+@@ -449,7 +466,7 @@
+         total_score += score
+ 
+     subject_count = len(subjects)
+-    average = round(total_score / subject_count) if subject_count else 0
++    average = round_half_up(total_score / subject_count) if subject_count else 0
+     overall_grade = get_overall_grade(average, thresholds)
+ 
+     # ── Class roll count + overall position ─────────────────────────
+@@ -482,10 +499,10 @@
+         if class_results:
+             totals: dict[int, list[int]] = {}
+             for r in class_results:
+-                totals.setdefault(r.student_id, []).append(int(round(_computed_score(r))))
++                totals.setdefault(r.student_id, []).append(round_half_up(_computed_score(r)))
+ 
+             averages = [
+-                (sid, round(sum(scores) / len(scores)))
++                (sid, round_half_up(sum(scores) / len(scores)))
+                 for sid, scores in totals.items() if scores
+             ]
+             averages.sort(key=lambda pair: (-pair[1], pair[0]))
+--- a/backend/api/views/report_view.py
++++ b/backend/api/views/report_view.py
+@@ -41,6 +41,8 @@
+     get_thresholds,
+     get_grade_and_remark,
+     get_overall_grade,
++    dedupe_results_by_subject,
++    round_half_up,
+ )
+ from .result_view import assign_subject_positions
+ from apps.results.views import format_position
+@@ -272,10 +274,17 @@
+         thresholds = get_thresholds(level)
+         show_position = level != "nursery_kg"
+ 
+-        results = list(
+-            Result.objects
+-            .filter(student=student, term=term, year=year)
+-            .select_related("subject", "school_class")
++        # One row per subject name: a student can hold two Result rows whose
++        # Subject rows share a name (carried-forward row on last class's
++        # subject + a fresh row on the current class's subject).
++        results = dedupe_results_by_subject(
++            list(
++                Result.objects
++                .filter(student=student, term=term, year=year)
++                .select_related("subject", "school_class")
++                .order_by("id")
++            ),
++            student.school_class_id,
+         )
+ 
+         report, has_promo = _fetch_report(student, term, year)
+@@ -299,8 +308,8 @@
+                 None,
+             )
+         school_class_name = (
+-            term_school_class.name if term_school_class
+-            else (student.school_class.name if student.school_class else None)
++            str(term_school_class) if term_school_class
++            else (str(student.school_class) if student.school_class else None)
+         )
+ 
+         class_results = []
+@@ -358,6 +367,20 @@
+                 }
+ 
+                 class_results = [r for r in raw_class_results if r.student_id in valid_student_ids]
++                # Same de-duplication for every classmate, so rankings and
++                # class averages don't count a student's subject twice.
++                _per_student: dict = {}
++                for r in class_results:
++                    _per_student.setdefault(r.student_id, []).append(r)
++                _own_ids = {r.id for r in results}
++                class_results = [
++                    r
++                    for sid, rows in _per_student.items()
++                    for r in (
++                        [x for x in rows if x.id in _own_ids] if sid == student.id
++                        else dedupe_results_by_subject(rows, target_class_id)
++                    )
++                ]
+ 
+             if class_results:
+                 assign_subject_positions(class_results)
+@@ -375,10 +398,10 @@
+                 # the frontend no longer displays it — see Reports.jsx.
+                 totals: dict[int, list[int]] = {}
+                 for r in class_results:
+-                    totals.setdefault(r.student_id, []).append(int(round(_computed_score(r))))
++                    totals.setdefault(r.student_id, []).append(round_half_up(_computed_score(r)))
+ 
+                 averages = [
+-                    (sid, round(sum(scores) / len(scores)))
++                    (sid, round_half_up(sum(scores) / len(scores)))
+                     for sid, scores in totals.items() if scores
+                 ]
+                 averages.sort(key=lambda pair: (-pair[1], pair[0]))
+@@ -405,7 +428,7 @@
+             # FIX: recompute from components instead of trusting r.score,
+             # which has been found to be stale/out-of-sync for some rows
+             # (see _computed_score() docstring).
+-            score = int(round(_computed_score(r)))
++            score = round_half_up(_computed_score(r))
+             grade, remark = get_grade_and_remark(score, thresholds)
+             subjects.append({
+                 "subject": r.subject.name,
+@@ -424,7 +447,7 @@
+                 failed += 1
+ 
+         subject_count = len(subjects)
+-        average = round(total_score / subject_count) if subject_count else 0
++        average = round_half_up(total_score / subject_count) if subject_count else 0
+         overall_grade = get_overall_grade(average, thresholds)
+ 
+         # ── Attendance — single aggregate query ───────────────────────
+--- a/backend/api/views/result_view.py
++++ b/backend/api/views/result_view.py
+@@ -11,8 +11,13 @@
+ from rest_framework.viewsets import ModelViewSet
+ 
+ from apps.results.models import Result
++from apps.students.models import Student
++from apps.subjects.models import Subject
+ from api.serializers.result_serializer import ResultSerializer
+-from .grades import get_grade_and_remark, get_thresholds, get_overall_grade
++from .grades import (
++    get_grade_and_remark, get_thresholds, get_overall_grade,
++    dedupe_results_by_subject, round_half_up,
++)
+ 
+ # ── Audit logging ────────────────────────────────────────────────────────
+ from apps.audit.models import AuditLog
+@@ -375,6 +380,21 @@
+                 continue
+ 
+             try:
++                # Reject a subject from another class: subjects are per-class
++                # rows, so saving one creates a duplicate same-named subject
++                # on the student's report.
++                chk = Subject.objects.filter(pk=record["subject"]).first()
++                stu = Student.objects.filter(pk=record["student"]).first()
++                if chk is None or stu is None:
++                    errors.append({"record": record, "error": "Unknown student or subject."})
++                    continue
++                if stu.school_class_id and chk.school_class_id != stu.school_class_id:
++                    errors.append({"record": record, "error": (
++                        f"Subject '{chk.name}' belongs to {chk.school_class}, but "
++                        f"{stu.full_name} is in {stu.school_class}."
++                    )})
++                    continue
++
+                 existing = Result.objects.filter(
+                     student_id=record["student"],
+                     subject_id=record["subject"],
+@@ -515,6 +535,14 @@
+             qs = qs.filter(year=year)
+ 
+         results = list(qs)
++        # One row per subject name per student (see dedupe_results_by_subject).
++        by_student: dict = {}
++        for r in results:
++            by_student.setdefault(r.student_id, []).append(r)
++        results = [
++            r for rows in by_student.values()
++            for r in dedupe_results_by_subject(rows, rows[0].student.school_class_id)
++        ]
+         assign_subject_positions(results)
+ 
+         student_map: dict = {}
+--- a/backend/apps/results/management/commands/audit_stray_result_classes.py
++++ b/backend/apps/results/management/commands/audit_stray_result_classes.py
+@@ -0,0 +1,139 @@
++"""
++Management command: audit_stray_result_classes
++
++Finds (and optionally repairs) Result rows that make a report show the same
++subject twice, or that sit on a subject from the wrong class.
++
++Background: Subject rows are per-class, and Result is unique on
++(student, subject, term, year). A student can therefore hold two results whose
++subjects share a name — typically a carried-forward row that still points at
++last class's subject, plus a fresh row entered on the current class's subject.
++
++What it checks, per student, for the chosen term/year:
++  1. DUPLICATE  - several results whose subject names match (case/space-insensitive).
++                  Keeps the row on the student's CURRENT-class subject (then
++                  the newest) and deletes the others.
++  2. WRONG-CLASS - a single result on a subject from another class. Re-points it
++                  to the same-named subject in the student's current class when
++                  one exists and the student has no result for it yet.
++  3. STALE SCORE - stored `score` != reopen + ca + exams. Re-saves the row.
++
++A duplicate group is skipped (reported as REVIEW) when the row that would be
++kept is empty (0 marks) but the one that would be deleted has marks — a human
++should decide that one.
++
++Usage:
++    python manage.py audit_stray_result_classes --term term1 --year 2026          # dry run
++    python manage.py audit_stray_result_classes --term term1 --year 2026 --apply  # write changes
++"""
++from collections import defaultdict
++
++from django.core.management.base import BaseCommand
++from django.db import transaction
++
++from apps.results.models import Result
++from apps.subjects.models import Subject
++from api.views.grades import normalize_subject_name, dedupe_results_by_subject
++
++
++class Command(BaseCommand):
++    help = "Report/repair duplicate-subject, wrong-class and stale-score Result rows."
++
++    def add_arguments(self, parser):
++        parser.add_argument("--term", default="term1", choices=["term1", "term2", "term3"])
++        parser.add_argument("--year", type=int, default=2026)
++        parser.add_argument("--apply", action="store_true", help="Write changes (default is a dry run).")
++
++    def handle(self, *args, **opts):
++        term, year, apply_ = opts["term"], opts["year"], opts["apply"]
++        tag = "" if apply_ else "[DRY RUN] "
++
++        rows = list(
++            Result.objects.filter(term=term, year=year)
++            .select_related("student", "student__school_class", "subject", "subject__school_class")
++            .order_by("id")
++        )
++        by_student = defaultdict(list)
++        for r in rows:
++            by_student[r.student_id].append(r)
++
++        counts = {"duplicate": 0, "repointed": 0, "review": 0, "stale": 0, "deleted": 0}
++        affected = set()   # (subject_id, class_id) pairs needing rank recompute
++
++        with transaction.atomic():
++            for sid, srows in by_student.items():
++                student = srows[0].student
++                cls_id = student.school_class_id
++
++                groups = defaultdict(list)
++                for r in srows:
++                    groups[normalize_subject_name(r.subject.name)].append(r)
++
++                for name, grp in groups.items():
++                    if len(grp) > 1:
++                        counts["duplicate"] += 1
++                        keep = dedupe_results_by_subject(grp, cls_id)[0]
++                        drop = [r for r in grp if r.id != keep.id]
++                        desc = "; ".join(
++                            f"#{r.id} {r.subject} score={r.score}" for r in grp
++                        )
++                        if keep.score == 0 and any(d.score > 0 for d in drop):
++                            counts["review"] += 1
++                            self.stdout.write(self.style.WARNING(
++                                f"{tag}REVIEW  {student} / {name}: kept row is empty -> {desc}"))
++                            continue
++                        self.stdout.write(
++                            f"{tag}DUPLICATE {student} / {name}: keep #{keep.id}, "
++                            f"drop {[d.id for d in drop]}  ({desc})")
++                        if apply_:
++                            for d in drop:
++                                affected.add((d.subject_id, cls_id))
++                                d.delete()
++                                counts["deleted"] += 1
++                            affected.add((keep.subject_id, cls_id))
++                    else:
++                        r = grp[0]
++                        if cls_id and r.subject.school_class_id != cls_id:
++                            target = next(
++                                (sj for sj in Subject.objects.filter(school_class_id=cls_id)
++                                 if normalize_subject_name(sj.name) == name),
++                                None,
++                            )
++                            clash = target and Result.objects.filter(
++                                student=student, subject=target, term=term, year=year
++                            ).exists()
++                            if target and not clash:
++                                counts["repointed"] += 1
++                                self.stdout.write(
++                                    f"{tag}WRONG-CLASS {student} / {name}: "
++                                    f"{r.subject} -> {target}")
++                                if apply_:
++                                    affected.add((r.subject_id, cls_id))
++                                    r.subject = target
++                                    r.school_class_id = cls_id
++                                    r.save()
++                                    affected.add((target.id, cls_id))
++                            else:
++                                self.stdout.write(self.style.WARNING(
++                                    f"{tag}WRONG-CLASS {student} / {name}: on {r.subject} "
++                                    f"but no free matching subject in {student.school_class}"))
++
++                for r in srows:
++                    if round(r.reopen + r.ca + r.exams, 1) != r.score:
++                        counts["stale"] += 1
++                        self.stdout.write(f"{tag}STALE-SCORE #{r.id} {student}: stored {r.score}")
++                        if apply_ and Result.objects.filter(pk=r.pk).exists():
++                            r.save()
++
++            if apply_:
++                from api.views.result_view import recompute_subject_positions
++                for subject_id, class_id in affected:
++                    recompute_subject_positions(subject_id, term, class_id, year)
++            else:
++                transaction.set_rollback(True)
++
++        self.stdout.write(self.style.SUCCESS(
++            f"{tag}duplicates={counts['duplicate']} (deleted rows={counts['deleted']}), "
++            f"re-pointed={counts['repointed']}, needs review={counts['review']}, "
++            f"stale scores={counts['stale']}"
++        ))
+--- a/backend/apps/results/management/commands/migrate_2026.py
++++ b/backend/apps/results/management/commands/migrate_2026.py
+@@ -1,6 +1,6 @@
+ """
+-Management command: carry_forward_results.py
+-Location: backend/apps/results/management/commands/carry_forward_results.py
++Management command: migrate_2026.py
++Location: backend/apps/results/management/commands/migrate_2026.py
+ 
+ Clones Result rows from one (term, year) into another, preserving
+ reopen/ca/exams as a starting baseline for the new term. This is a
+@@ -32,13 +32,13 @@
+     command is safe to reuse for any future year-end rollover.
+ 
+ Usage:
+-    python manage.py carry_forward_results \\
++    python manage.py migrate_2026 \\
+         --from-term term3 --from-year 2025 \\
+         --to-term term3   --to-year 2026 \\
+         --dry-run
+ 
+     # once the dry run looks right:
+-    python manage.py carry_forward_results \\
++    python manage.py migrate_2026 \\
+         --from-term term3 --from-year 2025 \\
+         --to-term term3   --to-year 2026
+ """
+@@ -47,6 +47,8 @@
+ from django.db import IntegrityError, transaction
+ 
+ from apps.results.models import Result
++from apps.subjects.models import Subject
++from api.views.grades import normalize_subject_name
+ 
+ # Mirrors ResultViewSet.COMPONENT_MAX / the model's field validators.
+ COMPONENT_MAX = {"reopen": 20, "ca": 40, "exams": 40}
+@@ -98,9 +100,36 @@
+         skipped_invalid = 0
+         affected_combos = set()  # (subject_id, term, school_class_id, year)
+ 
++        # Subjects are per-class rows. A carried-forward result must point at
++        # the same-named subject of the student's NEW class, otherwise the
++        # report ends up with this row AND the one the teacher enters later
++        # (same subject name twice).
++        subjects_by_class = {}
++        def class_subject(class_id, name):
++            if class_id not in subjects_by_class:
++                subjects_by_class[class_id] = {
++                    normalize_subject_name(sj.name): sj
++                    for sj in Subject.objects.filter(school_class_id=class_id)
++                }
++            return subjects_by_class[class_id].get(normalize_subject_name(name))
++
+         for res in source_qs:
++            target_class = res.school_class if keep_source_class else (
++                res.student.school_class or res.school_class
++            )
++            target_subject = res.subject
++            if target_class and res.subject.school_class_id != target_class.id:
++                target_subject = class_subject(target_class.id, res.subject.name)
++                if target_subject is None:
++                    self.stdout.write(self.style.WARNING(
++                        f"  SKIPPING student={res.student} subject={res.subject}: "
++                        f"{target_class} has no subject named {res.subject.name!r}"
++                    ))
++                    skipped_invalid += 1
++                    continue
++
+             already_exists = Result.objects.filter(
+-                student=res.student, subject=res.subject, term=to_term, year=to_year,
++                student=res.student, subject=target_subject, term=to_term, year=to_year,
+             ).exists()
+             if already_exists:
+                 skipped_existing += 1
+@@ -122,13 +151,9 @@
+                 skipped_invalid += 1
+                 continue
+ 
+-            target_class = res.school_class if keep_source_class else (
+-                res.student.school_class or res.school_class
+-            )
+-
+             to_create.append(Result(
+                 student=res.student,
+-                subject=res.subject,
++                subject=target_subject,
+                 school_class=target_class,
+                 term=to_term,
+                 year=to_year,
+@@ -137,7 +162,7 @@
+                 exams=res.exams,
+                 # score is recomputed by Result.save() below; not set here.
+             ))
+-            affected_combos.add((res.subject_id, to_term, target_class.id if target_class else None, to_year))
++            affected_combos.add((target_subject.id, to_term, target_class.id if target_class else None, to_year))
+ 
+         self.stdout.write(
+             f"Plan: create {len(to_create)}, skip {skipped_existing} existing, "
+@@ -168,7 +193,6 @@
+                             f"{row.student} / {row.subject}"
+                         ))
+ 
+-                from .grades import get_current_year  # local import to avoid cycles
+                 from api.views.result_view import recompute_subject_positions
+ 
+                 for subject_id, term, class_id, year in affected_combos:
+--- /dev/null
++++ b/backend/apps/results/test_duplicate_subjects.py
+@@ -0,0 +1,108 @@
++"""Regression tests: same subject printed twice on the Term 1 2026 report."""
++from io import StringIO
++
++from django.contrib.auth import get_user_model
++from django.core.management import call_command
++from django.test import TestCase
++from rest_framework.test import APIClient
++
++from apps.classes.models import SchoolClass
++from apps.students.models import Student
++from apps.subjects.models import Subject
++from apps.results.models import Result
++from api.views.grades import (
++    get_grade_and_remark, get_thresholds, round_half_up, dedupe_results_by_subject,
++)
++
++TERM, YEAR = "term1", 2026
++
++
++class DuplicateSubjectTests(TestCase):
++    def setUp(self):
++        User = get_user_model()
++        self.admin = User.objects.create_user(username="admin", password="x", is_staff=True, is_superuser=True)
++        self.api = APIClient()
++        self.api.force_authenticate(self.admin)
++
++        self.b3 = SchoolClass.objects.create(name="Basic 3", level="basic_1_6")
++        self.b4 = SchoolClass.objects.create(name="Basic 4", level="basic_1_6")
++        self.m3 = Subject.objects.create(name="Mathematics", school_class=self.b3)
++        self.m4 = Subject.objects.create(name="Mathematics", school_class=self.b4)
++        self.e4 = Subject.objects.create(name="English", school_class=self.b4)
++
++        u = User.objects.create_user(username="s1", password="x")
++        # student was in Basic 3, has been promoted to Basic 4
++        self.student = Student.objects.create(
++            user=u, admission_number="A1", first_name="Ama", last_name="K", school_class=self.b4)
++
++        # carried-forward baseline still on LAST class's subject + fresh entry on current subject
++        self.stale = Result.objects.create(student=self.student, subject=self.m3, school_class=self.b4,
++                                           term=TERM, year=YEAR, reopen=10, ca=20, exams=20)
++        self.fresh = Result.objects.create(student=self.student, subject=self.m4, school_class=self.b4,
++                                           term=TERM, year=YEAR, reopen=15, ca=30, exams=30)
++        Result.objects.create(student=self.student, subject=self.e4, school_class=self.b4,
++                              term=TERM, year=YEAR, reopen=10, ca=20, exams=20)
++
++    def _report(self):
++        r = self.api.get(f"/api/report/student/{self.student.id}/?term={TERM}&year={YEAR}")
++        self.assertEqual(r.status_code, 200, r.content)
++        return r.json()
++
++    def test_report_lists_each_subject_once_and_keeps_current_class_row(self):
++        data = self._report()
++        names = [s["subject"] for s in data["subjects"]]
++        self.assertEqual(sorted(names), ["English", "Mathematics"])
++        maths = next(s for s in data["subjects"] if s["subject"] == "Mathematics")
++        self.assertEqual(maths["score"], 75)            # fresh row, not the 50 baseline
++        self.assertEqual(data["total_score"], 125)      # 75 + 50, not 175
++        self.assertEqual(data["average_score"], 63)     # 62.5 rounds half UP
++        self.assertEqual(data["school_class"], "Basic 4")
++
++    def test_pdf_still_builds(self):
++        r = self.api.get(f"/api/report/student/{self.student.id}/pdf/?term={TERM}&year={YEAR}")
++        self.assertEqual(r.status_code, 200)
++
++    def test_bulk_save_rejects_other_class_subject(self):
++        r = self.api.post("/api/results/bulk-save/", [{
++            "student": self.student.id, "subject": self.m3.id, "term": TERM, "year": YEAR,
++            "reopen": 5, "ca": 5, "exams": 5}], format="json")
++        self.assertEqual(r.status_code, 400)
++        self.assertIn("belongs to", r.json()["errors"][0]["error"])
++
++    def test_serializer_rejects_other_class_subject(self):
++        r = self.api.post("/api/results/", {
++            "student": self.student.id, "subject": self.m3.id, "term": "term2", "year": YEAR,
++            "reopen": 5, "ca": 5, "exams": 5}, format="json")
++        self.assertEqual(r.status_code, 400)
++        self.assertIn("subject", r.json())
++
++    def test_repair_command_dry_run_then_apply(self):
++        out = StringIO()
++        call_command("audit_stray_result_classes", "--term", TERM, "--year", YEAR, stdout=out)
++        self.assertIn("DUPLICATE", out.getvalue())
++        self.assertEqual(Result.objects.filter(student=self.student).count(), 3)   # dry run wrote nothing
++        call_command("audit_stray_result_classes", "--term", TERM, "--year", YEAR, "--apply", stdout=StringIO())
++        self.assertEqual(Result.objects.filter(student=self.student).count(), 2)
++        self.assertFalse(Result.objects.filter(pk=self.stale.pk).exists())
++        self.assertTrue(Result.objects.filter(pk=self.fresh.pk).exists())
++
++    def test_repair_repoints_single_wrong_class_row(self):
++        self.stale.delete()
++        self.fresh.delete()
++        old = Result.objects.create(student=self.student, subject=self.m3, school_class=self.b4,
++                                    term=TERM, year=YEAR, reopen=10, ca=20, exams=20)
++        call_command("audit_stray_result_classes", "--term", TERM, "--year", YEAR, "--apply", stdout=StringIO())
++        old.refresh_from_db()
++        self.assertEqual(old.subject_id, self.m4.id)
++
++    def test_grade_band_50_54_basic_1_6_is_E(self):
++        self.assertEqual(get_grade_and_remark(52, get_thresholds("basic_1_6"))[0], "E")
++        self.assertEqual(get_grade_and_remark(49, get_thresholds("basic_1_6"))[0], "E2")
++
++    def test_round_half_up_and_normalised_dedupe(self):
++        self.assertEqual(round_half_up(72.5), 73)
++        self.assertEqual(round_half_up(62.4), 62)
++        sp = Subject.objects.create(name=" mathematics ", school_class=self.b3)
++        r = Result.objects.create(student=self.student, subject=sp, school_class=self.b4,
++                                  term="term2", year=YEAR, reopen=1, ca=1, exams=1)
++        self.assertEqual(len(dedupe_results_by_subject([r, r], self.b4.id)), 1)
+--- a/backend/apps/students/management/commands/promote_students.py
++++ b/backend/apps/students/management/commands/promote_students.py
+@@ -71,8 +71,24 @@
+ 
+         # Resolve target SchoolClass objects up front so a missing/typo'd
+         # class name is caught before touching any student, not mid-loop.
+-        class_by_name = {c.name: c for c in SchoolClass.objects.all()}
+-        target_class_cache = {}
++        all_classes = list(SchoolClass.objects.all())
++        class_by_name = {}
++        for c in all_classes:
++            class_by_name.setdefault(c.name, []).append(c)
++
++        def pick_target(old_cls, new_name):
++            """
++            Same-section target when classes have sections (Basic 3 A -> Basic 4 A),
++            otherwise the only class with that name. Returns None if ambiguous.
++            """
++            candidates = class_by_name.get(new_name, [])
++            if len(candidates) == 1:
++                return candidates[0]
++            same = [c for c in candidates if (c.section or "") == (old_cls.section or "")]
++            return same[0] if len(same) == 1 else None
++
++        # Validate up front so a missing/typo'd class name is caught before
++        # touching any student, not mid-loop.
+         for old_name, new_name in CLASS_PROMOTION_MAP.items():
+             if old_name not in class_by_name:
+                 self.stdout.write(self.style.WARNING(
+@@ -81,7 +97,11 @@
+                 continue
+             if new_name not in class_by_name:
+                 raise CommandError(f"Target class {new_name!r} does not exist. Aborting.")
+-            target_class_cache[old_name] = class_by_name[new_name]
++            for old_cls in class_by_name[old_name]:
++                if pick_target(old_cls, new_name) is None:
++                    raise CommandError(
++                        f"Cannot tell which {new_name!r} section {old_cls} should move to. Aborting."
++                    )
+ 
+         students = (
+             Student.objects
+@@ -94,7 +114,8 @@
+ 
+         for student in students:
+             old_class = student.school_class
+-            new_class = target_class_cache.get(old_class.name)
++            new_name = CLASS_PROMOTION_MAP.get(old_class.name)
++            new_class = pick_target(old_class, new_name) if new_name else None
+ 
+             if new_class is None:
+                 left_in_place.append(student)
+--- a/frontend/admin-dashboard/src/pages/Reports.jsx
++++ b/frontend/admin-dashboard/src/pages/Reports.jsx
+@@ -63,6 +63,7 @@
+   "7": "bg-red-100 text-red-700",
+   "8": "bg-red-200 text-red-800",
+   "9": "bg-red-300 text-red-900",
++  E: "bg-yellow-100 text-yellow-800",
+   E2: "bg-orange-100 text-orange-800",
+   E3: "bg-red-100 text-red-700",
+   E4: "bg-red-200 text-red-800",
+@@ -86,6 +87,7 @@
+   { range: "80-89", grade: "B", label: "VERY GOOD" },
+   { range: "60-79", grade: "C", label: "GOOD" },
+   { range: "55-59", grade: "D", label: "HIGH AVERAGE" },
++  { range: "50-54", grade: "E", label: "AVERAGE" },
+   { range: "45-49", grade: "E2", label: "BELOW AVERAGE" },
+   { range: "40-44", grade: "E3", label: "LOW" },
+   { range: "35-39", grade: "E4", label: "LOWER" },
+@@ -154,6 +156,7 @@
+ 
+ const fmt = (v) => (v == null ? "-" : Math.round(v));
+ 
++
+ const calcAttendancePct = (present, total) =>
+   total ? Math.round((present / total) * 100) : 0;
+ 
+@@ -482,7 +485,7 @@
+   const gradeScale = level === "basic_7_9" ? GRADE_SCALE_B79 : GRADE_SCALE_B16;
+ 
+   const subjectNames = useMemo(
+-    () => report?.subjects?.map((s) => s.subject) || [],
++    () => [...new Set(report?.subjects?.map((s) => s.subject) || [])],
+     [report]
+   );
+ 
+@@ -819,7 +822,7 @@
+                         GRADE_COLORS[sub.grade] || "bg-slate-100 text-slate-600";
+                       return (
+                         <tr
+-                          key={sub.subject ?? i}
++                          key={`${sub.subject ?? "subject"}-${i}`}
+                           className={`border-t border-slate-50 hover:bg-blue-50/30 transition-colors ${
+                             i % 2 === 0 ? "bg-white" : "bg-slate-50/40"
+                           }`}
+--- a/frontend/admin-dashboard/src/pages/Results.jsx
++++ b/frontend/admin-dashboard/src/pages/Results.jsx
+@@ -32,6 +32,7 @@
+   "B":  { label: "VERY GOOD",     color: "#059669" },
+   "C":  { label: "GOOD",          color: "#0284c7" },
+   "D":  { label: "HIGH AVERAGE",  color: "#0891b2" },
++  "E":  { label: "AVERAGE",       color: "#ca8a04" },
+   "E2": { label: "BELOW AVERAGE", color: "#ea580c" },
+   "E3": { label: "LOW",           color: "#dc2626" },
+   "E4": { label: "LOWER",         color: "#b91c1c" },
+@@ -54,6 +55,7 @@
+   { range: "80–89",  grade: "B",  remark: "VERY GOOD"  },
+   { range: "60–79",  grade: "C",  remark: "GOOD"       },
+   { range: "55–59",  grade: "D",  remark: "HIGH AVG"   },
++  { range: "50–54",  grade: "E",  remark: "AVERAGE"    },
+   { range: "45–49",  grade: "E2", remark: "BELOW AVG"  },
+   { range: "40–44",  grade: "E3", remark: "LOW"        },
+   { range: "35–39",  grade: "E4", remark: "LOWER"      },
+@@ -80,7 +82,8 @@
+   }
+   if (score >= 90) return "A";  if (score >= 80) return "B";
+   if (score >= 60) return "C";  if (score >= 55) return "D";
+-  if (score >= 45) return "E2"; if (score >= 40) return "E3";
++  if (score >= 50) return "E";  if (score >= 45) return "E2";
++  if (score >= 40) return "E3";
+   if (score >= 35) return "E4"; return "E5";
+ };
+ 
+--- a/frontend/admin-dashboard/src/pages/student/constants.js
++++ b/frontend/admin-dashboard/src/pages/student/constants.js
+@@ -20,6 +20,7 @@
+   "B":  { label: "VERY GOOD",     bg: "#d1fae5", color: "#065f46" },
+   "C":  { label: "GOOD",          bg: "#dbeafe", color: "#1e40af" },
+   "D":  { label: "HIGH AVERAGE",  bg: "#cffafe", color: "#164e63" },
++  "E":  { label: "AVERAGE",       bg: "#fef9c3", color: "#854d0e" },
+   "E2": { label: "BELOW AVERAGE", bg: "#ffedd5", color: "#9a3412" },
+   "E3": { label: "LOW",           bg: "#fee2e2", color: "#991b1b" },
+   "E4": { label: "LOWER",         bg: "#fecaca", color: "#7f1d1d" },
+--- a/frontend/admin-dashboard/src/pages/teacher/Helpers.jsx
++++ b/frontend/admin-dashboard/src/pages/teacher/Helpers.jsx
+@@ -60,7 +60,7 @@
+ ];
+ const THRESHOLDS_B16 = [
+   [90, "A"], [80, "B"], [60, "C"], [55, "D"],
+-  [45, "E2"], [40, "E3"], [35, "E4"], [0, "E5"],
++  [50, "E"], [45, "E2"], [40, "E3"], [35, "E4"], [0, "E5"],
+ ];
+ 
+ /**
+--- a/frontend/admin-dashboard/src/pages/teacher/constants.js
++++ b/frontend/admin-dashboard/src/pages/teacher/constants.js
+@@ -24,6 +24,7 @@
+   "B":  { label: "VERY GOOD",     color: "#059669", bg: "bg-emerald-50  text-emerald-700" },
+   "C":  { label: "GOOD",          color: "#0284c7", bg: "bg-blue-100    text-blue-800"    },
+   "D":  { label: "HIGH AVERAGE",  color: "#0891b2", bg: "bg-cyan-100    text-cyan-800"    },
++  "E":  { label: "AVERAGE",       color: "#ca8a04", bg: "bg-yellow-100  text-yellow-800"  },
+   "E2": { label: "BELOW AVERAGE", color: "#ea580c", bg: "bg-orange-100  text-orange-800"  },
+   "E3": { label: "LOW",           color: "#dc2626", bg: "bg-red-100     text-red-700"     },
+   "E4": { label: "LOWER",         color: "#b91c1c", bg: "bg-red-200     text-red-800"     },
+@@ -46,6 +47,7 @@
+   { range: "80–89",  grade: "B",  label: "VERY GOOD"     },
+   { range: "60–79",  grade: "C",  label: "GOOD"          },
+   { range: "55–59",  grade: "D",  label: "HIGH AVERAGE"  },
++  { range: "50–54",  grade: "E",  label: "AVERAGE"       },
+   { range: "45–49",  grade: "E2", label: "BELOW AVERAGE" },
+   { range: "40–44",  grade: "E3", label: "LOW"           },
+   { range: "35–39",  grade: "E4", label: "LOWER"         },

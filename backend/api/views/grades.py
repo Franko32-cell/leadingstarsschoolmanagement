@@ -30,6 +30,7 @@ GRADE_THRESHOLDS_B16 = [
     (80, "B",  "VERY GOOD"),
     (60, "C",  "GOOD"),
     (55, "D",  "HIGH AVERAGE"),
+    (50, "E",  "AVERAGE"),
     (45, "E2", "BELOW AVERAGE"),
     (40, "E3", "LOW"),
     (35, "E4", "LOWER"),
@@ -227,6 +228,51 @@ def has_promotion_fields() -> bool:
 # ---------------------------------------------------------------------------
 # Grading helpers
 # ---------------------------------------------------------------------------
+
+
+def round_half_up(value) -> int:
+    """
+    Round to the nearest whole number, with .5 always rounding UP (72.5 -> 73).
+    Python's built-in round() rounds half to even (72.5 -> 72) while the
+    frontend's Math.round rounds half up, so the report and screen disagreed.
+    """
+    from decimal import Decimal, ROUND_HALF_UP
+    return int(Decimal(str(value or 0)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def normalize_subject_name(name) -> str:
+    """Key used to decide two Subject rows are 'the same subject'."""
+    return " ".join(str(name or "").split()).casefold()
+
+
+def dedupe_results_by_subject(results, current_class_id=None):
+    """
+    Collapse Result rows for ONE student so each subject name appears once.
+
+    Subjects are per-class rows, so a student can legitimately end up with two
+    Result rows whose subjects have the same name (e.g. a carried-forward row
+    still pointing at last year's class subject plus a freshly entered row
+    for the current class). Preference order for the row kept:
+      1. subject belongs to the student's current class
+      2. row whose own school_class matches the current class
+      3. most recently created / highest id
+    Original ordering of first appearance is preserved.
+    """
+    best = {}
+    order = []
+    for r in results:
+        key = normalize_subject_name(r.subject.name)
+        rank = (
+            1 if current_class_id and r.subject.school_class_id == current_class_id else 0,
+            1 if current_class_id and r.school_class_id == current_class_id else 0,
+            r.id or 0,
+        )
+        if key not in best:
+            order.append(key)
+            best[key] = (rank, r)
+        elif rank > best[key][0]:
+            best[key] = (rank, r)
+    return [best[k][1] for k in order]
 
 
 def get_thresholds(level: str) -> list:

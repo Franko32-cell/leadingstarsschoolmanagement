@@ -1,6 +1,6 @@
 """
-Management command: carry_forward_results.py
-Location: backend/apps/results/management/commands/carry_forward_results.py
+Management command: migrate_2026.py
+Location: backend/apps/results/management/commands/migrate_2026.py
 
 Clones Result rows from one (term, year) into another, preserving
 reopen/ca/exams as a starting baseline for the new term. This is a
@@ -32,13 +32,13 @@ Fixes vs. the original script:
     command is safe to reuse for any future year-end rollover.
 
 Usage:
-    python manage.py carry_forward_results \\
+    python manage.py migrate_2026 \\
         --from-term term3 --from-year 2025 \\
         --to-term term3   --to-year 2026 \\
         --dry-run
 
     # once the dry run looks right:
-    python manage.py carry_forward_results \\
+    python manage.py migrate_2026 \\
         --from-term term3 --from-year 2025 \\
         --to-term term3   --to-year 2026
 """
@@ -47,6 +47,8 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import IntegrityError, transaction
 
 from apps.results.models import Result
+from apps.subjects.models import Subject
+from api.views.grades import normalize_subject_name
 
 # Mirrors ResultViewSet.COMPONENT_MAX / the model's field validators.
 COMPONENT_MAX = {"reopen": 20, "ca": 40, "exams": 40}
@@ -98,9 +100,36 @@ class Command(BaseCommand):
         skipped_invalid = 0
         affected_combos = set()  # (subject_id, term, school_class_id, year)
 
+        # Subjects are per-class rows. A carried-forward result must point at
+        # the same-named subject of the student's NEW class, otherwise the
+        # report ends up with this row AND the one the teacher enters later
+        # (same subject name twice).
+        subjects_by_class = {}
+        def class_subject(class_id, name):
+            if class_id not in subjects_by_class:
+                subjects_by_class[class_id] = {
+                    normalize_subject_name(sj.name): sj
+                    for sj in Subject.objects.filter(school_class_id=class_id)
+                }
+            return subjects_by_class[class_id].get(normalize_subject_name(name))
+
         for res in source_qs:
+            target_class = res.school_class if keep_source_class else (
+                res.student.school_class or res.school_class
+            )
+            target_subject = res.subject
+            if target_class and res.subject.school_class_id != target_class.id:
+                target_subject = class_subject(target_class.id, res.subject.name)
+                if target_subject is None:
+                    self.stdout.write(self.style.WARNING(
+                        f"  SKIPPING student={res.student} subject={res.subject}: "
+                        f"{target_class} has no subject named {res.subject.name!r}"
+                    ))
+                    skipped_invalid += 1
+                    continue
+
             already_exists = Result.objects.filter(
-                student=res.student, subject=res.subject, term=to_term, year=to_year,
+                student=res.student, subject=target_subject, term=to_term, year=to_year,
             ).exists()
             if already_exists:
                 skipped_existing += 1
@@ -122,13 +151,9 @@ class Command(BaseCommand):
                 skipped_invalid += 1
                 continue
 
-            target_class = res.school_class if keep_source_class else (
-                res.student.school_class or res.school_class
-            )
-
             to_create.append(Result(
                 student=res.student,
-                subject=res.subject,
+                subject=target_subject,
                 school_class=target_class,
                 term=to_term,
                 year=to_year,
@@ -137,7 +162,7 @@ class Command(BaseCommand):
                 exams=res.exams,
                 # score is recomputed by Result.save() below; not set here.
             ))
-            affected_combos.add((res.subject_id, to_term, target_class.id if target_class else None, to_year))
+            affected_combos.add((target_subject.id, to_term, target_class.id if target_class else None, to_year))
 
         self.stdout.write(
             f"Plan: create {len(to_create)}, skip {skipped_existing} existing, "
@@ -168,7 +193,6 @@ class Command(BaseCommand):
                             f"{row.student} / {row.subject}"
                         ))
 
-                from .grades import get_current_year  # local import to avoid cycles
                 from api.views.result_view import recompute_subject_positions
 
                 for subject_id, term, class_id, year in affected_combos:

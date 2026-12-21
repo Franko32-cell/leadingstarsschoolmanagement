@@ -41,6 +41,8 @@ from .grades import (
     get_thresholds,
     get_grade_and_remark,
     get_overall_grade,
+    dedupe_results_by_subject,
+    round_half_up,
 )
 from .result_view import assign_subject_positions
 from apps.results.views import format_position
@@ -272,10 +274,17 @@ class StudentReportView(APIView):
         thresholds = get_thresholds(level)
         show_position = level != "nursery_kg"
 
-        results = list(
-            Result.objects
-            .filter(student=student, term=term, year=year)
-            .select_related("subject", "school_class")
+        # One row per subject name: a student can hold two Result rows whose
+        # Subject rows share a name (carried-forward row on last class's
+        # subject + a fresh row on the current class's subject).
+        results = dedupe_results_by_subject(
+            list(
+                Result.objects
+                .filter(student=student, term=term, year=year)
+                .select_related("subject", "school_class")
+                .order_by("id")
+            ),
+            student.school_class_id,
         )
 
         report, has_promo = _fetch_report(student, term, year)
@@ -299,8 +308,8 @@ class StudentReportView(APIView):
                 None,
             )
         school_class_name = (
-            term_school_class.name if term_school_class
-            else (student.school_class.name if student.school_class else None)
+            str(term_school_class) if term_school_class
+            else (str(student.school_class) if student.school_class else None)
         )
 
         class_results = []
@@ -358,6 +367,20 @@ class StudentReportView(APIView):
                 }
 
                 class_results = [r for r in raw_class_results if r.student_id in valid_student_ids]
+                # Same de-duplication for every classmate, so rankings and
+                # class averages don't count a student's subject twice.
+                _per_student: dict = {}
+                for r in class_results:
+                    _per_student.setdefault(r.student_id, []).append(r)
+                _own_ids = {r.id for r in results}
+                class_results = [
+                    r
+                    for sid, rows in _per_student.items()
+                    for r in (
+                        [x for x in rows if x.id in _own_ids] if sid == student.id
+                        else dedupe_results_by_subject(rows, target_class_id)
+                    )
+                ]
 
             if class_results:
                 assign_subject_positions(class_results)
@@ -375,10 +398,10 @@ class StudentReportView(APIView):
                 # the frontend no longer displays it — see Reports.jsx.
                 totals: dict[int, list[int]] = {}
                 for r in class_results:
-                    totals.setdefault(r.student_id, []).append(int(round(_computed_score(r))))
+                    totals.setdefault(r.student_id, []).append(round_half_up(_computed_score(r)))
 
                 averages = [
-                    (sid, round(sum(scores) / len(scores)))
+                    (sid, round_half_up(sum(scores) / len(scores)))
                     for sid, scores in totals.items() if scores
                 ]
                 averages.sort(key=lambda pair: (-pair[1], pair[0]))
@@ -405,7 +428,7 @@ class StudentReportView(APIView):
             # FIX: recompute from components instead of trusting r.score,
             # which has been found to be stale/out-of-sync for some rows
             # (see _computed_score() docstring).
-            score = int(round(_computed_score(r)))
+            score = round_half_up(_computed_score(r))
             grade, remark = get_grade_and_remark(score, thresholds)
             subjects.append({
                 "subject": r.subject.name,
@@ -424,7 +447,7 @@ class StudentReportView(APIView):
                 failed += 1
 
         subject_count = len(subjects)
-        average = round(total_score / subject_count) if subject_count else 0
+        average = round_half_up(total_score / subject_count) if subject_count else 0
         overall_grade = get_overall_grade(average, thresholds)
 
         # ── Attendance — single aggregate query ───────────────────────

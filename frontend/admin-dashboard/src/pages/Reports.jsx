@@ -63,6 +63,7 @@ const GRADE_COLORS = {
   "7": "bg-red-100 text-red-700",
   "8": "bg-red-200 text-red-800",
   "9": "bg-red-300 text-red-900",
+  E: "bg-yellow-100 text-yellow-800",
   E2: "bg-orange-100 text-orange-800",
   E3: "bg-red-100 text-red-700",
   E4: "bg-red-200 text-red-800",
@@ -86,6 +87,7 @@ const GRADE_SCALE_B16 = [
   { range: "80-89", grade: "B", label: "VERY GOOD" },
   { range: "60-79", grade: "C", label: "GOOD" },
   { range: "55-59", grade: "D", label: "HIGH AVERAGE" },
+  { range: "50-54", grade: "E", label: "AVERAGE" },
   { range: "45-49", grade: "E2", label: "BELOW AVERAGE" },
   { range: "40-44", grade: "E3", label: "LOW" },
   { range: "35-39", grade: "E4", label: "LOWER" },
@@ -153,6 +155,7 @@ const getStudentName = (s) =>
   "Unknown";
 
 const fmt = (v) => (v == null ? "-" : Math.round(v));
+
 
 const calcAttendancePct = (present, total) =>
   total ? Math.round((present / total) * 100) : 0;
@@ -482,7 +485,7 @@ const Reports = () => {
   const gradeScale = level === "basic_7_9" ? GRADE_SCALE_B79 : GRADE_SCALE_B16;
 
   const subjectNames = useMemo(
-    () => report?.subjects?.map((s) => s.subject) || [],
+    () => [...new Set(report?.subjects?.map((s) => s.subject) || [])],
     [report]
   );
 
@@ -819,7 +822,7 @@ const Reports = () => {
                         GRADE_COLORS[sub.grade] || "bg-slate-100 text-slate-600";
                       return (
                         <tr
-                          key={sub.subject ?? i}
+                          key={`${sub.subject ?? "subject"}-${i}`}
                           className={`border-t border-slate-50 hover:bg-blue-50/30 transition-colors ${
                             i % 2 === 0 ? "bg-white" : "bg-slate-50/40"
                           }`}
