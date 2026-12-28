@@ -13,7 +13,7 @@ from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 from rest_framework.decorators import action
 
-from apps.fees.models import Fee, PaymentTransaction
+from apps.fees.models import Fee, PaymentTransaction, previous_balance, latest_fee
 from apps.students.models import Student
 from api.serializers.fee_serializer import FeeSerializer
 from apps.fees.services.termii import TermiiSMSService, TermiiSMSError
@@ -89,6 +89,8 @@ def paystack_webhook(request):
     except Fee.DoesNotExist:
         logger.error("Paystack webhook: Fee %s not found", fee_id)
         return Response({"status": "fee not found"})
+
+    fee = latest_fee(fee.student_id)  # old debt lives on the latest bill
 
     # Cap amount at current balance to prevent negative balance
     if amount > fee.balance:
@@ -202,6 +204,7 @@ class FeeViewSet(ModelViewSet):
 
         if student:      qs = qs.filter(student_id=student)
         if term:         qs = qs.filter(term=term)
+        if params.get("year"): qs = qs.filter(year=params["year"])
         if school_class: qs = qs.filter(student__school_class_id=school_class)
 
         if status_param == "paid":
@@ -217,7 +220,12 @@ class FeeViewSet(ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="pay")
     def pay(self, request, pk=None):
-        fee    = self.get_object()
+        fee = self.get_object()
+        if latest_fee(fee.student_id).pk != fee.pk:
+            return Response(
+                {"error": "This balance was carried forward. Pay on the latest term."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         amount = request.data.get("amount")
         note   = request.data.get("note", "")
 
@@ -394,7 +402,7 @@ class FeeViewSet(ModelViewSet):
                     if t.recorded_by else "System"
                 ),
                 "term":              fee.term,
-                "year":              t.created_at.year,
+                "year":              fee.year,
                 "date":              t.created_at.strftime("%d %b %Y"),
                 "time":              t.created_at.strftime("%I:%M %p"),
                 "total_amount":      str(total_amount),
@@ -413,7 +421,7 @@ class FeeViewSet(ModelViewSet):
         term       = request.data.get("term")
         amount     = request.data.get("amount")
 
-        if not all([student_id, term, amount]):
+        if not all([student_id, term, amount, request.data.get("year")]):
             return Response(
                 {"error": "student, term and amount are required"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -430,11 +438,12 @@ class FeeViewSet(ModelViewSet):
         fee, is_new = Fee.objects.get_or_create(
             student=student,
             term=term,
+            year=request.data.get("year"),
             defaults={
                 "amount":        to_decimal(amount),
                 "book_user_fee": to_decimal(request.data.get("book_user_fee")),
                 "workbook_fee":  to_decimal(request.data.get("workbook_fee")),
-                "arrears":       to_decimal(request.data.get("arrears")),
+                "arrears":       to_decimal(request.data.get("arrears"), previous_balance(student, request.data.get("year"), term)),
                 "paid":          Decimal("0"),
             },
         )
@@ -469,7 +478,7 @@ class FeeViewSet(ModelViewSet):
         term         = request.data.get("term")
         amount       = request.data.get("amount")
 
-        if not all([school_class, term, amount]):
+        if not all([school_class, term, amount, request.data.get("year")]):
             return Response(
                 {"error": "school_class, term and amount are required"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -503,11 +512,13 @@ class FeeViewSet(ModelViewSet):
         for student in students:
             fee, is_new = Fee.objects.get_or_create(
                 student=student,
-                term=term,
-                defaults={
+            term=term,
+            year=request.data.get("year"),
+            defaults={
                     "amount":        amount,
                     "book_user_fee": book_user_fee,
                     "workbook_fee":  workbook_fee,
+                    "arrears":       previous_balance(student, request.data.get("year"), term),
                     "paid":          Decimal("0"),
                 },
             )
@@ -592,6 +603,7 @@ class FeeViewSet(ModelViewSet):
         fees = Fee.objects.filter(
             student__school_class_id=school_class,
             term=term,
+            year=request.query_params.get("year"),
         ).select_related("student")
 
         agg = fees.aggregate(
@@ -668,7 +680,7 @@ class FeeViewSet(ModelViewSet):
         fees = Fee.objects.filter(
             student__school_class_id=school_class,
             term=term,
-            created_at__year=year,
+            year=year,
         ).select_related("student")
 
         data = [
@@ -706,7 +718,7 @@ class FeeViewSet(ModelViewSet):
         deleted_count, _ = Fee.objects.filter(
             student__school_class_id=school_class,
             term=term,
-            created_at__year=year,
+            year=year,
         ).delete()
 
         log_action(
