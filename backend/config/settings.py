@@ -233,16 +233,11 @@ AUTHENTICATION_BACKENDS = [
     "django.contrib.auth.backends.ModelBackend",
 ]
 
-# django-axes: suspend account after 3 failed login attempts.
-# Locked by username only (not IP) so the account stays suspended
-# regardless of which device/network is used, and so a distributed
-# attacker guessing many usernames from one IP can't dodge the lock
-# by spreading attempts across IPs.
-# AXES_COOLOFF_TIME = None means no auto-unlock — the account stays
-# suspended until an admin resets it (see LoginView / management command).
-AXES_FAILURE_LIMIT = 3
+# django-axes: lock an account for 30 minutes after 5 failed logins.
+# Locked by username only, so switching networks does not bypass it.
+AXES_FAILURE_LIMIT = 5
 AXES_LOCKOUT_PARAMETERS = ["username"]
-AXES_COOLOFF_TIME = None
+AXES_COOLOFF_TIME = timedelta(minutes=30)
 AXES_RESET_ON_SUCCESS = True
 
 

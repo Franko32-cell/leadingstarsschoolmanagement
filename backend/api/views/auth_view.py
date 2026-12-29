@@ -123,8 +123,8 @@ class LoginView(APIView):
                 {
                     "error": "account_suspended",
                     "message": (
-                        "This account has been suspended after multiple failed login "
-                        "attempts. Please contact your administrator to reset it."
+                        "Too many failed login attempts. "
+                        "Please try again in 30 minutes."
                     ),
                 },
                 status=status.HTTP_403_FORBIDDEN,
