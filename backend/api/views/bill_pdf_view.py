@@ -375,12 +375,13 @@ class StudentFeeBillPDFView(APIView):
 
     def get(self, request, student_id):
         term = request.query_params.get("term")
+        year = request.query_params.get("year") or timezone.now().year
         if not term:
             from rest_framework.response import Response
             return Response({"error": "term is required"}, status=400)
 
         student = get_object_or_404(Student, id=student_id)
-        fee = Fee.objects.filter(student=student, term=term).first()
+        fee = Fee.objects.filter(student=student, term=term, year=year).first()
 
         if not fee:
             from rest_framework.response import Response
@@ -389,7 +390,6 @@ class StudentFeeBillPDFView(APIView):
                 status=404
             )
 
-        year = getattr(fee, "year", None) or timezone.now().year
 
         buffer = BytesIO()
         pdf = SimpleDocTemplate(
@@ -442,7 +442,8 @@ class ClassFeeBillPDFView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        term         = request.query_params.get("term")
+        term = request.query_params.get("term")
+        year = request.query_params.get("year") or timezone.now().year
         school_class = request.query_params.get("school_class")
 
         if not term or not school_class:
@@ -451,7 +452,7 @@ class ClassFeeBillPDFView(APIView):
 
         fees = (
             Fee.objects
-            .filter(student__school_class_id=school_class, term=term)
+            .filter(student__school_class_id=school_class, term=term, year=year)
             .select_related("student", "student__school_class")
             .order_by("student__admission_number")
         )
@@ -459,7 +460,6 @@ class ClassFeeBillPDFView(APIView):
             from rest_framework.response import Response
             return Response({"error": "No fee records found."}, status=404)
 
-        year       = getattr(fees.first(), "year", None) or timezone.now().year
         class_name = fees.first().student.school_class.name if fees.first().student.school_class else "—"
 
         buffer = BytesIO()
