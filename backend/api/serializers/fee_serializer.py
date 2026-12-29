@@ -54,6 +54,7 @@ class FeeSerializer(serializers.ModelSerializer):
             "student_name",
             "admission_number",
             "term",
+            "year",
             "amount",
             "book_user_fee",
             "workbook_fee",

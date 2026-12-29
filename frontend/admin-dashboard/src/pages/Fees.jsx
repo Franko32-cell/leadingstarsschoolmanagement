@@ -6,7 +6,7 @@ const TERMS = [
   { value: "term2", label: "Term 2" },
   { value: "term3", label: "Term 3" },
 ];
-const YEARS = [2026, 2025, 2024, 2023, 2022];
+const YEARS = [2027, 2026, 2025, 2024, 2023, 2022];
 const STATUS_FILTERS = [
   { value: "",        label: "All"     },
   { value: "paid",    label: "Paid"    },
@@ -226,7 +226,7 @@ const Fees = () => {
   const [classes, setClasses]               = useState([]);
   const [students, setStudents]             = useState([]);
   const [selectedClass, setSelectedClass]   = useState("");
-  const [selectedTerm, setSelectedTerm]     = useState("term1");
+  const [selectedTerm, setSelectedTerm]     = useState("term2");
   const [selectedYear, setSelectedYear]     = useState(String(YEARS[0]));
   const [statusFilter, setStatusFilter]     = useState("");
   const [summary, setSummary]               = useState(null);
@@ -286,7 +286,7 @@ const Fees = () => {
 
   const openHistory = async (fee) => {
     setHistoryFee(fee); setTransactions([]); setLoadingHistory(true);
-    try { const r = await API.get(`/fees/${fee.id}/transactions/`); setTransactions(r.data.transactions || []); }
+    try { const r = await API.get(`/fees/${fee.id}/transactions/`); setTransactions(r.data || []); }
     catch { setTransactions([]); }
     finally { setLoadingHistory(false); }
   };
@@ -418,7 +418,7 @@ const Fees = () => {
     if (!selectedStudent || !selectedTerm || !studentAssign.amount) { setError("Please select a student, term, and enter a fee amount."); return; }
     setAssigningStudent(true); setError("");
     try {
-      await API.post("/fees/assign-student/", { student: selectedStudent, term: selectedTerm, year: selectedYear, amount: studentAssign.amount, book_user_fee: studentAssign.book_user_fee || 0, workbook_fee: studentAssign.workbook_fee || 0, arrears: studentAssign.arrears || 0 });
+      await API.post("/fees/assign-student/", { student: selectedStudent, term: selectedTerm, year: selectedYear, amount: studentAssign.amount, book_user_fee: studentAssign.book_user_fee || 0, workbook_fee: studentAssign.workbook_fee || 0, arrears: studentAssign.arrears || undefined });
       setSuccess("Fee assigned successfully.");
       const cap = selectedStudent;
       setStudentAssign({ ...emptyAssign }); setSelectedStudent(""); fetchSummary();
