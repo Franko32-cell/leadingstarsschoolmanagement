@@ -603,7 +603,7 @@ class FeeViewSet(ModelViewSet):
         fees = Fee.objects.filter(
             student__school_class_id=school_class,
             term=term,
-            year=request.query_params.get("year"),
+            **({"year": request.query_params["year"]} if request.query_params.get("year") else {}),
         ).select_related("student")
 
         agg = fees.aggregate(
